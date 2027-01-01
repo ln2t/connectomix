@@ -2,12 +2,48 @@
 
 from bids import BIDSLayout
 from pathlib import Path
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Set
+import json
 import logging
 import glob
+import re
 
 from connectomix.io.paths import validate_bids_dir, validate_derivatives_dir
 from connectomix.utils.validation import sanitize_filename
+
+
+# Denoised series that connectomix can read. fmridenoiser writes desc-denoised
+# without censoring, and desc-censored (retained volumes only) with censoring.
+DENOISED_DESCS = ("denoised", "censored")
+
+
+def find_superseded_full_series(paths: List[str]) -> Set[str]:
+    """Find full-length series that must not be used instead of a censored one.
+    
+    With censoring, fmridenoiser 1.0.0 wrote both desc-censored and a full-length
+    desc-denoised file that still contains the excluded volumes. Newer versions
+    write desc-denoised only for runs without censoring, and say so with the
+    "Representation" field of the JSON sidecar: these files are kept.
+    
+    Args:
+        paths: Paths of desc-denoised and desc-censored BOLD files
+    
+    Returns:
+        Paths of the desc-denoised files to ignore
+    """
+    def key(path: str) -> str:
+        return re.sub(r"_(censoring|desc)-[^_]+", "", str(path))
+    
+    censored = {key(p) for p in paths if "_desc-censored_" in Path(p).name}
+    superseded = set()
+    for path in paths:
+        if "_desc-denoised_" not in Path(path).name or key(path) not in censored:
+            continue
+        sidecar = Path(str(path).replace(".nii.gz", ".json"))
+        metadata = json.loads(sidecar.read_text()) if sidecar.exists() else {}
+        if "Representation" not in metadata:
+            superseded.add(path)
+    return superseded
 
 
 def create_bids_layout(
@@ -52,7 +88,11 @@ def create_bids_layout(
                 logger.debug(f"  Found fmridenoiser at default location: {default_fmridenoiser}")
         else:
             # Check if BIDS_DIR itself contains denoised files
-            denoised_files = glob.glob(str(bids_dir / "**" / "*desc-denoised_bold.nii.gz"), recursive=True)
+            denoised_files = [
+                path
+                for desc in DENOISED_DESCS
+                for path in glob.glob(str(bids_dir / "**" / f"*desc-{desc}_bold.nii.gz"), recursive=True)
+            ]
             if len(denoised_files) > 0:
                 derivatives_list.append(str(bids_dir))
                 if logger:
@@ -182,7 +222,7 @@ def query_participant_files(
     query_params = {
         'extension': 'nii.gz',
         'suffix': 'bold',
-        'desc': 'denoised',
+        'desc': list(DENOISED_DESCS),
         'scope': 'derivatives',
         'invalid_filters': 'allow',  # Allow derivative-specific entities like 'desc'
     }
@@ -205,7 +245,7 @@ def query_participant_files(
     if len(func_files) == 0:
         raise BIDSError(
             f"No denoised functional files found matching criteria: {query_params}\n"
-            f"Connectomix requires denoised fMRI data (desc-denoised_bold).\n"
+            f"Connectomix requires denoised fMRI data (desc-denoised_bold or desc-censored_bold).\n"
             f"Denoised outputs can be obtained from fmridenoiser or similar denoising pipelines.\n"
             f"If denoised data is in non-standard location, specify with --derivatives"
         )
@@ -217,6 +257,15 @@ def query_participant_files(
         if func_file.path not in seen_paths:
             func_files_unique.append(func_file)
             seen_paths.add(func_file.path)
+    
+    superseded = find_superseded_full_series([f.path for f in func_files_unique])
+    if superseded:
+        func_files_unique = [f for f in func_files_unique if f.path not in superseded]
+        if logger:
+            logger.warning(
+                f"Ignoring {len(superseded)} full-length desc-denoised file(s) written next to "
+                f"a desc-censored version by an older fmridenoiser. The censored series are used."
+            )
     
     # Get corresponding JSON sidecars
     json_files = []

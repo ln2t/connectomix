@@ -23,6 +23,7 @@ from connectomix.io.readers import load_seeds_file, parse_inline_seeds, get_repe
 from connectomix.preprocessing.canica import run_canica_atlas
 from connectomix.preprocessing.censoring import (
     TemporalCensor,
+    load_sample_mask,
     load_events_file,
     find_events_file,
 )
@@ -161,7 +162,7 @@ def run_participant_pipeline(
             raise BIDSError(
                 "No functional files found matching the specified criteria.\n"
                 "Connectomix requires either:\n"
-                "  (1) fmridenoiser denoised outputs (desc-denoised_bold), or\n"
+                "  (1) fmridenoiser denoised outputs (desc-denoised_bold or desc-censored_bold), or\n"
                 "  (2) fMRIPrep preprocessed outputs (desc-preproc_bold)\n"
                 "Please check your BIDS entities and ensure preprocessing outputs exist."
             )
@@ -243,16 +244,7 @@ def run_participant_pipeline(
                 censoring_summary = None
                 
                 # Extract TR from metadata (needed for GLM-based methods)
-                json_path = func_path.with_suffix('').with_suffix('.json')
-                if json_path.exists():
-                    t_r = get_repetition_time(json_path)
-                else:
-                    # Try to get TR from NIfTI header
-                    if len(denoised_img.header.get_zooms()) > 3:
-                        t_r = float(denoised_img.header.get_zooms()[3])
-                    else:
-                        t_r = 2.0  # Default assumption
-                        logger.debug(f"Could not determine TR, assuming {t_r}s")
+                t_r = _get_tr(func_path, denoised_img, logger)
                 
                 if config.temporal_censoring.enabled:
                     censor, censoring_summary = _apply_temporal_censoring(
@@ -794,6 +786,26 @@ def _generate_participant_report(
         return None
 
 
+def _get_tr(func_path: Path, img: nib.Nifti1Image, logger: logging.Logger) -> float:
+    """Get the repetition time from the JSON sidecar, or else from the NIfTI header.
+    
+    The desc-censored sidecars of fmridenoiser 1.0.0 have no RepetitionTime.
+    """
+    json_path = func_path.with_suffix('').with_suffix('.json')
+    if json_path.exists():
+        try:
+            return get_repetition_time(json_path)
+        except ValueError as e:
+            logger.warning(f"{e}: using the NIfTI header")
+    
+    zooms = img.header.get_zooms()
+    if len(zooms) > 3 and zooms[3] > 0:
+        return float(zooms[3])
+    
+    logger.warning("Could not determine TR, assuming 2.0s")
+    return 2.0
+
+
 def _apply_temporal_censoring(
     denoised_img: nib.Nifti1Image,
     func_path: Path,
@@ -827,18 +839,14 @@ def _apply_temporal_censoring(
     
     # Get data dimensions
     n_volumes = denoised_img.shape[-1]
+    sample_mask = None
+    if "_desc-censored_" in func_path.name:
+        # Events and masks refer to the original acquisition, not to retained volumes
+        sample_mask = load_sample_mask(func_path)
+        n_volumes = len(sample_mask)
     
     # Get TR
-    json_path = func_path.with_suffix('').with_suffix('.json')
-    if json_path.exists():
-        tr = get_repetition_time(json_path)
-    else:
-        # Try to get TR from NIfTI header
-        if len(denoised_img.header.get_zooms()) > 3:
-            tr = float(denoised_img.header.get_zooms()[3])
-        else:
-            tr = 2.0  # Default assumption
-            logger.warning(f"Could not determine TR, assuming {tr}s")
+    tr = _get_tr(func_path, denoised_img, logger)
     
     logger.info(f"Functional data: {n_volumes} volumes, TR={tr}s")
     
@@ -848,6 +856,7 @@ def _apply_temporal_censoring(
         n_volumes=n_volumes,
         tr=tr,
         logger=logger,
+        sample_mask=sample_mask,
     )
     
     # Apply initial drop

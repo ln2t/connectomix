@@ -62,6 +62,10 @@ connectomix --version
 
 Connectomix requires **pre-denoised fMRI data**. Before running Connectomix, you must first denoise your data using [fmridenoiser](https://github.com/ln2t/fmridenoiser) or another denoising pipeline that produces BIDS `desc-denoised_bold` files.
 
+Runs denoised with censoring (for example the `scrubbing5` strategy or `--fd-threshold`) are read from `desc-censored_bold`, which contains only the retained volumes. `--conditions` uses the sample mask written by fmridenoiser 1.1.0 or later to recover the original timing. fmridenoiser 1.0.0 also wrote a full-length `desc-denoised_bold` next to the censored file: connectomix ignores it.
+
+> **Results from connectomix 4.0.0:** that version used the full-length file, so results computed from censored fmridenoiser 1.0.0 outputs include the volumes that should have been removed. Compute them again with 4.1.0.
+
 Note that fmridenoiser expects fMRIPrep output as input (not raw BIDS data) - see [fmridenoiser](https://github.com/ln2t/fmridenoiser) for more information.
 
 **Complete Workflow:**
