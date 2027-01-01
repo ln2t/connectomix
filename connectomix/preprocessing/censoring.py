@@ -1,5 +1,6 @@
 """Temporal censoring for motion artifacts and condition selection."""
 
+import json
 import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -69,6 +70,43 @@ def find_events_file(
         return None
 
 
+def load_sample_mask(func_path: Path) -> np.ndarray:
+    """Load the original-time mask of a desc-censored BOLD file.
+    
+    A censored series contains only the retained volumes. The mask written by
+    fmridenoiser gives their position in the original acquisition.
+    
+    Args:
+        func_path: Path to a desc-censored BOLD file
+    
+    Returns:
+        Boolean array, one value per original volume (True: retained)
+    
+    Raises:
+        PreprocessingError: If the mask is missing or does not match the image
+    """
+    func_path = Path(func_path)
+    sidecar = func_path.with_name(func_path.name.replace(".nii.gz", ".json"))
+    metadata = json.loads(sidecar.read_text()) if sidecar.exists() else {}
+    mask_path = func_path.parent / metadata["SampleMask"] if metadata.get("SampleMask") else None
+    
+    if mask_path is None or not mask_path.exists():
+        raise PreprocessingError(
+            f"No sample mask found for {func_path.name}. Selecting conditions or volumes in a "
+            f"censored series requires the original timing of its volumes. Run a recent version "
+            f"of fmridenoiser (1.1.0 or later) again to get it."
+        )
+    
+    keep = pd.read_csv(mask_path, sep="\t")["keep"].to_numpy().astype(bool)
+    n_volumes = nib.load(func_path).shape[-1]
+    if keep.sum() != n_volumes:
+        raise PreprocessingError(
+            f"Sample mask {mask_path.name} retains {keep.sum()} volumes, "
+            f"but {func_path.name} has {n_volumes}."
+        )
+    return keep
+
+
 class TemporalCensor:
     """Manage temporal censoring for motion artifacts and condition selection.
     
@@ -87,21 +125,25 @@ class TemporalCensor:
         n_volumes: int,
         tr: float,
         logger: Optional[logging.Logger] = None,
+        sample_mask: Optional[np.ndarray] = None,
     ):
         """Initialize temporal censor.
         
         Args:
             config: Temporal censoring configuration
-            n_volumes: Number of volumes in the data
+            n_volumes: Number of volumes in the original acquisition
             tr: Repetition time in seconds
             logger: Optional logger instance
+            sample_mask: For an already censored image, boolean array of length
+                n_volumes telling which original volumes it contains
         """
         self.config = config
         self.n_volumes = n_volumes
         self.tr = tr
         self._logger = logger or logging.getLogger(__name__)
         
-        self.mask = np.ones(n_volumes, dtype=bool)
+        self.sample_mask = sample_mask
+        self.mask = np.ones(n_volumes, dtype=bool) if sample_mask is None else sample_mask.copy()
         self.condition_masks: Dict[str, np.ndarray] = {}
         self.censoring_log: Dict[int, List[str]] = {}
         
@@ -157,6 +199,10 @@ class TemporalCensor:
         masker.apply_condition_selection(events_df, conditions)
         
         self.condition_masks = masker.condition_masks
+        if self.sample_mask is not None:
+            self.condition_masks = {
+                name: mask & self.sample_mask for name, mask in self.condition_masks.items()
+            }
         self._logger.info(f"Created condition masks for: {list(self.condition_masks.keys())}")
     
     def get_censoring_entity(self) -> Optional[str]:
@@ -235,6 +281,10 @@ class TemporalCensor:
             mask = self.condition_masks[condition]
         else:
             mask = self.mask
+        
+        # Masks are in original time: keep only the volumes present in the image
+        if self.sample_mask is not None:
+            mask = mask[self.sample_mask]
         
         # Apply mask to 4D data
         if len(data.shape) == 4:
